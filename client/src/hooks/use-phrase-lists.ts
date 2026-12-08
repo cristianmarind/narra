@@ -1,9 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { PERSISTED_PHRASES_PER_LIST } from "@/constants/practice";
 import { DEFAULT_LISTS } from "@/data/default-lists";
 import { useServices } from "@/services";
 import type {
   AcceptedTranslation,
+  DefaultListDef,
   Phrase,
   PhraseList,
   PhraseStats,
@@ -17,13 +19,13 @@ import { generateId } from "@/utils";
  */
 const SEEDED_KEY = "default_lists_seeded";
 
-/** Only the first phrase is ever persisted (see the lobby's warmup effect) */
+/** Only the first PERSISTED_PHRASES_PER_LIST phrases are ever persisted (see the lobby's warmup effect) */
 async function forgetPersistedListAudio(speech: SpeechService, list: PhraseList): Promise<void> {
   if (!speech.forgetPersisted || list.phrases.length === 0) return;
-  const first = list.phrases[0];
+  const leading = list.phrases.slice(0, PERSISTED_PHRASES_PER_LIST);
   await Promise.all([
-    speech.forgetPersisted([first.acceptedTranslations[0]], list.targetLanguage),
-    speech.forgetPersisted([first.nativeSentence], list.nativeLanguage),
+    speech.forgetPersisted(leading.map((p) => p.acceptedTranslations[0]), list.targetLanguage),
+    speech.forgetPersisted(leading.map((p) => p.nativeSentence), list.nativeLanguage),
   ]);
 }
 
@@ -33,7 +35,7 @@ interface PhraseListsContextValue {
   refresh: () => Promise<void>;
   createList: (name: string, nativeLanguage: string, targetLanguage: string) => Promise<PhraseList>;
   deleteList: (id: string) => Promise<void>;
-  addPhrase: (listId: string, nativeSentence: string, acceptedTranslations: string[]) => Promise<void>;
+  addPhrase: (listId: string, nativeSentence: string, acceptedTranslations: string[], properNouns?: string[]) => Promise<void>;
   updatePhrase: (listId: string, phraseId: string, updates: Partial<Pick<Phrase, "nativeSentence" | "acceptedTranslations">>) => Promise<void>;
   deletePhrase: (listId: string, phraseId: string) => Promise<void>;
   /** Persist a per-list practice preference (doesn't touch updatedAt) */
@@ -42,16 +44,46 @@ interface PhraseListsContextValue {
   addUserTranslation: (listId: string, phraseId: string, translation: string) => Promise<void>;
   /** Increment correct/incorrect stats for a phrase */
   recordPhraseResult: (listId: string, phraseId: string, isCorrect: boolean) => Promise<void>;
+  /**
+   * User-triggered check for new/updated default lists (pull-to-refresh, a
+   * manual button) — bypasses the manifest's 24h cache. Resolves to how many
+   * lists were added or updated, for UI feedback.
+   */
+  checkForListUpdates: () => Promise<number>;
 }
 
 const PhraseListsContext = createContext<PhraseListsContextValue | null>(null);
+
+/**
+ * Merge freshly-synced default-list phrases into what's already stored,
+ * matched by sentence text. Preserves id/stats/userTranslations for phrases
+ * that still exist so a content update doesn't wipe practice progress;
+ * phrases no longer present remotely are dropped, new ones get a fresh id.
+ */
+function mergeDefaultListPhrases(
+  existingPhrases: Phrase[],
+  remotePhrases: DefaultListDef["phrases"]
+): Phrase[] {
+  const existingBySentence = new Map(existingPhrases.map((p) => [p.nativeSentence, p]));
+  return remotePhrases.map((rp) => {
+    const match = existingBySentence.get(rp.nativeSentence);
+    return {
+      id: match?.id ?? generateId(),
+      nativeSentence: rp.nativeSentence,
+      acceptedTranslations: rp.acceptedTranslations,
+      ...(rp.properNouns?.length ? { properNouns: rp.properNouns } : {}),
+      ...(match?.userTranslations?.length ? { userTranslations: match.userTranslations } : {}),
+      ...(match?.stats ? { stats: match.stats } : {}),
+    };
+  });
+}
 
 /**
  * Provider that holds the single source of truth for phrase lists.
  * Must wrap all screens that use usePhraseLists().
  */
 export function PhraseListsProvider({ children }: { children: React.ReactNode }) {
-  const { storage, speech } = useServices();
+  const { storage, speech, defaultLists } = useServices();
   const [lists, setLists] = useState<PhraseList[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -65,6 +97,61 @@ export function PhraseListsProvider({ children }: { children: React.ReactNode })
     }
   }, [storage]);
 
+  /**
+   * Checks the default-lists manifest for content that's new or changed
+   * since the last sync, and applies it: patches an existing default list in
+   * place (matched by `defaultListId`, preserving progress via
+   * mergeDefaultListPhrases) or seeds a brand-new one when the manifest
+   * entry's id hasn't been seen before. Silent no-op offline or unconfigured.
+   *
+   * `force` skips the manifest's 24h cache — used for the user-triggered
+   * "check for updates" action, where the auto-sync-on-launch cache-first
+   * behavior would otherwise make the button/pull-to-refresh feel broken.
+   * Returns how many lists were added or updated, for UI feedback.
+   */
+  const syncDefaultLists = useCallback(async (force = false) => {
+    const updates = await defaultLists.checkForUpdates({ force });
+    if (updates.length === 0) return 0;
+
+    const current = await storage.getLists();
+    const now = new Date().toISOString();
+    for (const { id, def } of updates) {
+      const existing = current.find((l) => l.defaultListId === id);
+      if (existing) {
+        existing.name = def.name;
+        existing.nativeLanguage = def.nativeLanguage;
+        existing.targetLanguage = def.targetLanguage;
+        if (def.showTranslation !== undefined) existing.showTranslation = def.showTranslation;
+        existing.phrases = mergeDefaultListPhrases(existing.phrases, def.phrases);
+        existing.updatedAt = now;
+        await storage.saveList(existing);
+      } else {
+        await storage.saveList({
+          id: generateId(),
+          defaultListId: id,
+          name: def.name,
+          nativeLanguage: def.nativeLanguage,
+          targetLanguage: def.targetLanguage,
+          showTranslation: def.showTranslation,
+          phrases: def.phrases.map((p) => ({
+            id: generateId(),
+            nativeSentence: p.nativeSentence,
+            acceptedTranslations: p.acceptedTranslations,
+            ...(p.properNouns?.length ? { properNouns: p.properNouns } : {}),
+          })),
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+    await defaultLists.markApplied(updates.map(({ id, updatedAt }) => ({ id, updatedAt })));
+    await refresh();
+    return updates.length;
+  }, [defaultLists, storage, refresh]);
+
+  /** Public, user-triggered version of syncDefaultLists — always bypasses the cache. */
+  const checkForListUpdates = useCallback(() => syncDefaultLists(true), [syncDefaultLists]);
+
   useEffect(() => {
     (async () => {
       const seeded = await AsyncStorage.getItem(SEEDED_KEY);
@@ -74,9 +161,10 @@ export function PhraseListsProvider({ children }: { children: React.ReactNode })
         const existing = await storage.getLists();
         if (existing.length === 0) {
           const now = new Date().toISOString();
-          for (const def of DEFAULT_LISTS) {
+          for (const { id, def } of DEFAULT_LISTS) {
             await storage.saveList({
               id: generateId(),
+              defaultListId: id,
               name: def.name,
               nativeLanguage: def.nativeLanguage,
               targetLanguage: def.targetLanguage,
@@ -85,6 +173,7 @@ export function PhraseListsProvider({ children }: { children: React.ReactNode })
                 id: generateId(),
                 nativeSentence: p.nativeSentence,
                 acceptedTranslations: p.acceptedTranslations,
+                ...(p.properNouns?.length ? { properNouns: p.properNouns } : {}),
               })),
               createdAt: now,
               updatedAt: now,
@@ -94,8 +183,12 @@ export function PhraseListsProvider({ children }: { children: React.ReactNode })
         await AsyncStorage.setItem(SEEDED_KEY, "1");
       }
       await refresh();
+      // Bundled ids were never marked "applied", so this also picks up
+      // fresher content for them on the very first run that has internet —
+      // no need to wait for a later sync cycle.
+      await syncDefaultLists();
     })();
-  }, [refresh, storage]);
+  }, [refresh, storage, syncDefaultLists]);
 
   const createList = useCallback(
     async (name: string, nativeLanguage: string, targetLanguage: string) => {
@@ -129,7 +222,12 @@ export function PhraseListsProvider({ children }: { children: React.ReactNode })
   );
 
   const addPhrase = useCallback(
-    async (listId: string, nativeSentence: string, acceptedTranslations: string[]) => {
+    async (
+      listId: string,
+      nativeSentence: string,
+      acceptedTranslations: string[],
+      properNouns?: string[]
+    ) => {
       const list = await storage.getListById(listId);
       if (!list) return;
 
@@ -137,6 +235,7 @@ export function PhraseListsProvider({ children }: { children: React.ReactNode })
         id: generateId(),
         nativeSentence,
         acceptedTranslations,
+        ...(properNouns?.length ? { properNouns } : {}),
       };
 
       list.phrases.push(phrase);
@@ -261,6 +360,7 @@ export function PhraseListsProvider({ children }: { children: React.ReactNode })
     setListPreference,
     addUserTranslation,
     recordPhraseResult,
+    checkForListUpdates,
   };
 
   return React.createElement(PhraseListsContext.Provider, { value }, children);

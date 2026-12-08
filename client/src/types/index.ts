@@ -15,6 +15,13 @@ export interface Phrase {
   id: string;
   nativeSentence: string;
   acceptedTranslations: string[];
+  /**
+   * Words within the translations that speech recognition can't be expected
+   * to transcribe faithfully (Spanish names, brands, proper nouns). Spoken
+   * validation always accepts them, and they're fed to the recognizer as
+   * contextual biasing strings on platforms that support it.
+   */
+  properNouns?: string[];
   /** User-added translations during practice sessions */
   userTranslations?: AcceptedTranslation[];
   /** Per-phrase accuracy stats */
@@ -45,6 +52,69 @@ export interface PhraseList {
    * starting from zero). Persisted per list.
    */
   showTranslation?: boolean;
+  /**
+   * Id of the remote/bundled default list this was seeded from, if any. Lets
+   * the default-lists sync find this list again to apply content updates,
+   * and tells it the list was already offered before — so deleting it
+   * doesn't bring it back on the next sync. Absent on user-created/imported
+   * lists.
+   */
+  defaultListId?: string;
+}
+
+// ===== Default Lists (remote sync) =====
+
+/** Same shape as the import-JSON schema documented in list/import.tsx. */
+export interface DefaultListDef {
+  name: string;
+  nativeLanguage: string;
+  targetLanguage: string;
+  /** Enable learning mode (show the correct translation) when seeding */
+  showTranslation?: boolean;
+  phrases: {
+    nativeSentence: string;
+    acceptedTranslations: string[];
+    /** Names/Spanish words the recognizer can't transcribe faithfully; always accepted */
+    properNouns?: string[];
+  }[];
+}
+
+/**
+ * One entry of the remote default-lists manifest: where to fetch a list's
+ * full content, and when it last changed. `id` is stable across publishes —
+ * it ties a manifest entry to the local PhraseList it seeds/updates.
+ */
+export interface DefaultListManifestEntry {
+  id: string;
+  url: string;
+  updatedAt: string;
+}
+
+/** Shape of the remote manifest JSON consumed by the app. */
+export interface DefaultListsManifest {
+  version: number;
+  lists: DefaultListManifestEntry[];
+}
+
+export interface DefaultListsService {
+  /**
+   * Cache-first (TTL) check against the remote manifest, diffed against what
+   * was last applied locally. Returns the definitions that are new or
+   * changed — already fetched and validated — keyed by manifest id. Never
+   * throws; resolves to [] on any failure (offline, malformed, no manifest
+   * URL configured, etc).
+   *
+   * Pass `force: true` to skip the cached manifest even if it's still within
+   * its TTL — for a user-triggered "check for updates" action, where serving
+   * a possibly-stale cache would defeat the point of asking.
+   */
+  checkForUpdates(options?: { force?: boolean }): Promise<{ id: string; updatedAt: string; def: DefaultListDef }[]>;
+  /**
+   * Records that the given manifest entries were successfully applied
+   * locally, so they aren't reported as changed again next time. Call only
+   * after actually seeding/updating the corresponding lists.
+   */
+  markApplied(entries: { id: string; updatedAt: string }[]): Promise<void>;
 }
 
 // ===== Sponsored Ads =====
@@ -140,6 +210,29 @@ export interface AdsService {
   }): Promise<SessionAd | null>;
 }
 
+/**
+ * Full-screen AdMob ads (interstitial / rewarded), separate from the
+ * sponsored-phrase AdsService. Policy: at most one automatic ad every 2 days,
+ * shown when the user finishes or leaves their first practice of that window,
+ * plus voluntary ads the user opts into to support the app.
+ */
+export interface FullscreenAdsService {
+  /** False on web and when the native module isn't present (e.g. Expo Go). */
+  isAvailable: boolean;
+  /**
+   * Show the scheduled interstitial if the 2-day cooldown has elapsed and an
+   * ad is loaded. Resolves true only when an ad was actually shown. Never
+   * throws and never blocks navigation.
+   */
+  maybeShowSessionAd(): Promise<boolean>;
+  /**
+   * User-initiated rewarded ad ("watch an ad to support the app"). Resolves
+   * true when the ad was watched. Also resets the 2-day cooldown — the user
+   * already contributed.
+   */
+  showSupportAd(): Promise<boolean>;
+}
+
 /** Load status of a neural voice, as shown in Settings. */
 export type VoiceEngineStatus = "idle" | "loading" | "ready" | "failed";
 
@@ -181,11 +274,20 @@ export interface SpeechService {
   getEngineStatuses?(): { english: VoiceEngineStatus; spanish: VoiceEngineStatus };
 }
 
+export interface SpeechRecognitionOptions {
+  /**
+   * Words/phrases the recognizer should prioritize (expected vocabulary,
+   * proper nouns, voice commands). Honored by native recognizers (iOS
+   * contextualStrings, Android 13+ biasing strings); ignored on web.
+   */
+  contextualStrings?: string[];
+}
+
 export interface SpeechRecognitionService {
   /** Request microphone/recognition permissions. Returns true if granted. */
   requestPermissions(): Promise<boolean>;
   /** Start listening for speech in the given language (e.g. "en", "es"). */
-  start(language: string): void;
+  start(language: string, options?: SpeechRecognitionOptions): void;
   /** Stop listening and finalize the result. */
   stop(): void;
   /** Abort listening without finalizing. */

@@ -3,43 +3,7 @@
   "updatedAt": "2026-07-27T00:00:00Z",
   "campaigns": [
     {
-      "id": "codigofacilito-kiro-aws-2026-07",
-      "advertiser": "Código Facilito · Kiro · AWS",
-      "active": true,
-      "nativeLanguage": "es",
-      "targetLanguage": "en",
-      "phrases": [
-        {
-          "id": "cf-001",
-          "text": "Código Facilito en mi corazón.",
-          "acceptedTranslations": [
-            "Código Facilito in my heart.",
-            "Codigo Facilito in my heart."
-          ],
-          "level": "none"
-        },
-        {
-          "id": "cf-002",
-          "text": "Kiro, el mejor fantasma.",
-          "acceptedTranslations": [
-            "Kiro, the best ghost.",
-            "Kiro the best ghost."
-          ],
-          "level": "none"
-        },
-        {
-          "id": "cf-003",
-          "text": "La mejor nube es AWS.",
-          "acceptedTranslations": [
-            "The best cloud is AWS.",
-            "AWS is the best cloud."
-          ],
-          "level": "beginner"
-        }
-      ]
-    },
-    {
-      "id": "narra-2026-07",
+      "id": "narra-share-2026-08",
       "advertiser": "Narra",
       "active": true,
       "nativeLanguage": "es",
@@ -47,13 +11,21 @@
       "phrases": [
         {
           "id": "narra-001",
-          "text": "Narra, ganador de la hackathon.",
+          "text": "Comparte esta app.",
           "acceptedTranslations": [
-            "Narra, winner of the hackathon.",
-            "Narra, the hackathon winner.",
-            "Narra, the winner of the hackathon."
+            "Share this app.",
+            "Share the app."
           ],
           "level": "none"
+        },
+        {
+          "id": "narra-002",
+          "text": "Con Narra aprendes inglés.",
+          "acceptedTranslations": [
+            "With Narra, you learn English.",
+            "You learn English with Narra."
+          ],
+          "level": "beginner"
         }
       ]
     }

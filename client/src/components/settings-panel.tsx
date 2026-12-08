@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
-import { Pressable, StyleSheet, View } from "react-native";
+import { Pressable, StyleSheet, TextInput, View } from "react-native";
 
 import { ThemedText } from "@/components/themed-text";
 import { Brand, Radius, Spacing } from "@/constants/theme";
 import { useAppTheme } from "@/hooks/use-app-theme";
-import { useTheme } from "@/hooks/use-theme";
+import { useThinkTime } from "@/hooks/use-think-time";
 import { useTtsSpeed } from "@/hooks/use-tts-speed";
 import { useUserLevel } from "@/hooks/use-user-level";
 import { useServices } from "@/services";
-import type { VoiceEngineStatus } from "@/types";
+import type { ProficiencyLevel, VoiceEngineStatus } from "@/types";
 import { PROFICIENCY_LABELS, PROFICIENCY_LEVELS } from "@/types";
 
 const SPEED_OPTIONS = [
@@ -37,11 +37,16 @@ const STATUS_COLOR: Record<VoiceEngineStatus, string> = {
  * is the same panel on desktop and mobile.
  */
 export function SettingsPanel() {
-  const { mode, setMode } = useAppTheme();
+  const { mode, setMode, colors } = useAppTheme();
   const { speed, setSpeed } = useTtsSpeed();
   const { level, setLevel } = useUserLevel();
+  const {
+    firstWordSeconds,
+    perExtraWordSeconds,
+    setFirstWordSeconds,
+    setPerExtraWordSeconds,
+  } = useThinkTime();
   const { speech } = useServices();
-  const colors = useTheme();
 
   const [engineStatuses, setEngineStatuses] = useState<{
     english: VoiceEngineStatus;
@@ -114,21 +119,36 @@ export function SettingsPanel() {
         <ThemedText type="small" themeColor="textSecondary">
           Mi nivel
         </ThemedText>
-        <View style={styles.optionsRow}>
-          {PROFICIENCY_LEVELS.map((value) => (
-            <OptionButton
-              key={value}
-              label={PROFICIENCY_LABELS[value]}
-              active={level === value}
-              onPress={() => setLevel(value)}
-            />
-          ))}
-        </View>
+        <LevelSelector level={level} onChange={setLevel} />
         <ThemedText
           type="small"
           style={[styles.hint, { color: colors.textMuted }]}
         >
           Ajusta la dificultad de las frases patrocinadas
+        </ThemedText>
+      </View>
+
+      <View style={styles.section}>
+        <ThemedText type="small" themeColor="textSecondary">
+          Pausa para pensar (modo escucha)
+        </ThemedText>
+        <View style={styles.numberFieldRow}>
+          <NumberField
+            label="Primera palabra"
+            value={firstWordSeconds}
+            onCommit={setFirstWordSeconds}
+          />
+          <NumberField
+            label="Cada palabra extra"
+            value={perExtraWordSeconds}
+            onCommit={setPerExtraWordSeconds}
+          />
+        </View>
+        <ThemedText
+          type="small"
+          style={[styles.hint, { color: colors.textMuted }]}
+        >
+          En segundos, acepta decimales (ej: 0.3, 1.5, 2)
         </ThemedText>
       </View>
 
@@ -145,6 +165,55 @@ export function SettingsPanel() {
   );
 }
 
+/**
+ * Free-form decimal input for the think-time settings. Kept uncontrolled
+ * against the stored value while the user is typing (a raw string, so
+ * partial input like "0." or "1," doesn't get clobbered mid-edit) and only
+ * parses/commits on blur or submit; an invalid or empty value reverts to
+ * the last committed one instead of silently coercing to 0.
+ */
+function NumberField({
+  label,
+  value,
+  onCommit,
+}: {
+  label: string;
+  value: number;
+  onCommit: (value: number) => void;
+}) {
+  const { colors } = useAppTheme();
+  const [text, setText] = useState(String(value));
+
+  useEffect(() => {
+    setText(String(value));
+  }, [value]);
+
+  function commit() {
+    const parsed = parseFloat(text.replace(",", "."));
+    if (!isNaN(parsed)) {
+      onCommit(parsed);
+    } else {
+      setText(String(value));
+    }
+  }
+
+  return (
+    <View style={styles.numberField}>
+      <ThemedText type="small" themeColor="textSecondary">
+        {label}
+      </ThemedText>
+      <TextInput
+        value={text}
+        onChangeText={setText}
+        onBlur={commit}
+        onSubmitEditing={commit}
+        keyboardType="decimal-pad"
+        style={[styles.numberFieldInput, { borderColor: colors.border, color: colors.text }]}
+      />
+    </View>
+  );
+}
+
 function VoiceStatusRow({ label, status }: { label: string; status: VoiceEngineStatus }) {
   return (
     <View style={styles.voiceRow}>
@@ -152,6 +221,68 @@ function VoiceStatusRow({ label, status }: { label: string; status: VoiceEngineS
       <ThemedText type="small" style={{ color: STATUS_COLOR[status], fontWeight: "600" }}>
         {STATUS_LABEL[status]}
       </ThemedText>
+    </View>
+  );
+}
+
+/**
+ * Dropdown for "Mi nivel": the option grid used for the other settings makes
+ * "Principiante" wrap onto a second line in its column. A selector avoids
+ * that — each option gets the panel's full width when the list is open.
+ */
+function LevelSelector({
+  level,
+  onChange,
+}: {
+  level: ProficiencyLevel;
+  onChange: (level: ProficiencyLevel) => void;
+}) {
+  const { colors } = useAppTheme();
+  const [open, setOpen] = useState(false);
+
+  return (
+    <View>
+      <Pressable
+        onPress={() => setOpen((o) => !o)}
+        style={({ pressed }) => [
+          styles.selector,
+          { borderColor: colors.border },
+          pressed && styles.pressed,
+        ]}
+      >
+        <ThemedText style={styles.selectorValue}>
+          {PROFICIENCY_LABELS[level]}
+        </ThemedText>
+        <ThemedText style={{ color: colors.textMuted }}>{open ? "▲" : "▼"}</ThemedText>
+      </Pressable>
+
+      {open && (
+        <View
+          style={[
+            styles.selectorMenu,
+            { borderColor: colors.border, backgroundColor: colors.surface },
+          ]}
+        >
+          {PROFICIENCY_LEVELS.map((value) => {
+            const active = value === level;
+            return (
+              <Pressable
+                key={value}
+                onPress={() => {
+                  onChange(value);
+                  setOpen(false);
+                }}
+                style={({ pressed }) => [styles.selectorOption, pressed && styles.pressed]}
+              >
+                <ThemedText style={active && styles.selectorOptionActiveText}>
+                  {PROFICIENCY_LABELS[value]}
+                </ThemedText>
+                {active && <ThemedText style={{ color: Brand.accent }}>✓</ThemedText>}
+              </Pressable>
+            );
+          })}
+        </View>
+      )}
     </View>
   );
 }
@@ -165,7 +296,7 @@ function OptionButton({
   active: boolean;
   onPress: () => void;
 }) {
-  const colors = useTheme();
+  const { colors } = useAppTheme();
 
   return (
     <Pressable
@@ -226,11 +357,56 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontStyle: "italic",
   },
+  numberFieldRow: {
+    flexDirection: "row",
+    gap: Spacing.two,
+  },
+  numberField: {
+    flex: 1,
+    gap: Spacing.one,
+  },
+  numberFieldInput: {
+    paddingVertical: Spacing.two,
+    paddingHorizontal: Spacing.three,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    fontSize: 14,
+  },
   voiceRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
     paddingVertical: Spacing.one,
+  },
+  selector: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingVertical: Spacing.two,
+    paddingHorizontal: Spacing.three,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+  },
+  selectorValue: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  selectorMenu: {
+    marginTop: Spacing.one,
+    borderRadius: Radius.md,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  selectorOption: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    paddingVertical: Spacing.two,
+    paddingHorizontal: Spacing.three,
+  },
+  selectorOptionActiveText: {
+    color: Brand.accent,
+    fontWeight: "600",
   },
   pressed: {
     opacity: 0.7,

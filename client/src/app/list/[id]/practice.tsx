@@ -1,6 +1,15 @@
+import { useKeepAwake } from "expo-keep-awake";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Linking, Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  KeyboardAvoidingView,
+  Linking,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { ContentContainer } from "@/components/content-container";
@@ -10,10 +19,14 @@ import { ThemedText } from "@/components/themed-text";
 import { ThemedView } from "@/components/themed-view";
 import { AnswerInput } from "@/components/practice/answer-input";
 import { PracticeFeedback } from "@/components/practice/practice-feedback";
+import { TranslationsList } from "@/components/practice/translations-list";
+import { LOOKAHEAD_WINDOW_SIZE } from "@/constants/practice";
 import { Brand, Layout, Radius, Spacing } from "@/constants/theme";
 import {
   FEEDBACK_CORRECT,
   FEEDBACK_INCORRECT,
+  VERIFY_PROMPT_FIRST,
+  VERIFY_PROMPT_REPEAT,
   buildIntro,
   fixedPromptsFor,
   languageName,
@@ -22,17 +35,33 @@ import { usePhraseLists } from "@/hooks/use-phrase-lists";
 import { usePracticeSession } from "@/hooks/use-practice-session";
 import { useSpeech } from "@/hooks/use-speech";
 import { useSpeechRecognition } from "@/hooks/use-speech-recognition";
-import { useTheme } from "@/hooks/use-theme";
+import { useAppTheme } from "@/hooks/use-app-theme";
+import { useThinkTime } from "@/hooks/use-think-time";
 import { useUserLevel } from "@/hooks/use-user-level";
 import { useServices } from "@/services";
 import type { Phrase, PhraseList, PhraseResult, SessionAd } from "@/types";
-import { playBeep } from "@/utils";
+import { homologateSpokenAnswer, playBeep } from "@/utils";
 
 const TIMER_CORRECT_SECONDS = 3;
 const TIMER_INCORRECT_SECONDS = 15;
 
-/** Max phrases warmed ahead of the current one, per language, at any time */
-const WINDOW_SIZE = 5;
+/** Listen mode + self-verify: how long to wait for the user to grade themselves */
+const VERIFY_SECONDS = 10;
+
+/** Listen mode without self-verify: pause after the correct answer finishes
+ * playing, before auto-advancing — gives the user a beat to hear it land.
+ * Pressing "Siguiente" during this pause skips it via the usual handleNext(). */
+const LISTEN_NEXT_DELAY_SECONDS = 2;
+
+/**
+ * Words recognized while waiting for a spoken self-verify result. Was
+ * "correcto"/"incorrecto" — a near-minimal pair that a weak recognized
+ * prefix could flip into the other. "Bien"/"malo" don't share that risk.
+ * Each side also biases toward a couple of close variants — a meaning
+ * synonym and a phonetic near-miss — since the recognizer only picks among
+ * this list, and covering likely mishears here beats narrowing the list.
+ */
+const VERIFY_CONTEXT = ["bien", "bueno", "ven", "malo", "mal", "cal"];
 
 /**
  * Reorder phrases to match an explicit id sequence (from the list-detail
@@ -95,19 +124,61 @@ function insertSessionAd(phrases: Phrase[], ad: SessionAd): Phrase[] {
  */
 type VoicePhase = "answer" | "pre-command" | "post-command" | null;
 
+/**
+ * Listen mode phases (audio-only, no typing/STT for the answer itself):
+ * - "thinking": pause after the native phrase, for the user to produce their
+ *   answer mentally or aloud, before the correct one plays
+ * - "answer-playing": the correct answer is being read
+ * - "verifying": self-verify only — waiting (up to VERIFY_SECONDS) for the
+ *   user to grade themselves via button or spoken "bien"/"malo"
+ * - null: not in a listen phase (manual mode, or between phrases)
+ */
+type ListenStage = "thinking" | "answer-playing" | "verifying" | null;
+
+/** Recognizer biasing for command phases: the only words we expect to hear */
+const COMMAND_CONTEXT = [
+  "verify",
+  "verificar",
+  "repeat",
+  "repetir",
+  "next",
+  "siguiente",
+  "stop",
+  "parar",
+];
+
 export default function PracticeScreen() {
-  const { id, voiceMode: voiceModeParam, order: orderParam } = useLocalSearchParams<{
+  // Listen mode has long stretches with no touch input (the user just
+  // listens/thinks), so the OS would otherwise dim and lock the screen
+  // mid-session. Active only while this screen is mounted.
+  useKeepAwake();
+
+  const {
+    id,
+    mode: modeParam,
+    voiceMode: voiceModeParam,
+    selfVerify: selfVerifyParam,
+    order: orderParam,
+  } = useLocalSearchParams<{
     id: string;
+    /** "listen" (default, audio-only) or "manual" (type/speak the answer) */
+    mode?: string;
     voiceMode?: string;
+    /** Listen mode only: wait for the user to self-report the result */
+    selfVerify?: string;
     /** Comma-separated phrase ids, fixing the exact play order (set by the list screen's random toggle) */
     order?: string;
   }>();
+  const isListenMode = modeParam !== "manual";
   const voiceMode = voiceModeParam === "1";
+  const selfVerify = isListenMode && selfVerifyParam === "1";
 
   const { lists, addUserTranslation, recordPhraseResult } = usePhraseLists();
-  const { speech, ads } = useServices();
+  const { speech, ads, fullscreenAds } = useServices();
   const { level: userLevel } = useUserLevel();
-  const colors = useTheme();
+  const { firstWordSeconds: thinkFirstWordSeconds, perExtraWordSeconds: thinkPerExtraWordSeconds } =
+    useThinkTime();
+  const { colors } = useAppTheme();
   const router = useRouter();
   const { speak, speakFixed, speaking, stop: stopSpeaking } = useSpeech();
   const {
@@ -125,8 +196,10 @@ export default function PracticeScreen() {
     score,
     start,
     submitAnswer,
+    submitSelfGraded,
     overrideAsCorrect,
     next,
+    previous,
   } = usePracticeSession();
 
   const [answer, setAnswer] = useState("");
@@ -144,10 +217,22 @@ export default function PracticeScreen() {
   // Voice mode state
   const [voicePhase, setVoicePhase] = useState<VoicePhase>(null);
   const voicePhaseRef = useRef<VoicePhase>(null);
+
+  // Listen mode state: "thinking" (pause before the answer plays), "answer-playing"
+  // (correct answer being read), "verifying" (self-verify has taken over waiting)
+  const [listenStage, setListenStage] = useState<ListenStage>(null);
+  const listenStageRef = useRef<ListenStage>(null);
   const answerRef = useRef("");
+  // True while the answer field holds a transcript (vs typed text). Spoken
+  // answers get homologated when listening ends; typed ones never do.
+  const answerSpokenRef = useRef(false);
 
   // The intro is spoken only before the first phrase of the session
   const introSpokenRef = useRef(false);
+
+  // The full "di BIEN o MALO" prompt is spoken only the first time voice
+  // self-verify kicks in; later phrases just get the short "Califica"
+  const verifyPromptSpokenRef = useRef(false);
 
   // Bumped when the user advances or leaves; speech chains capture the value
   // at their start and bail if it changed, so stopping the current utterance
@@ -158,6 +243,13 @@ export default function PracticeScreen() {
   // Voice phases must never (re)activate the microphone once the screen lost
   // focus — every activation path checks this first
   const isFocusedRef = useRef(true);
+
+  // Manual pause, available in every mode. Every automatic activation path
+  // (TTS chains, timers, mic re-activation) checks this the same way it
+  // checks isFocusedRef, so pausing mid-flight actually halts things instead
+  // of just hiding them.
+  const [paused, setPaused] = useState(false);
+  const isPausedRef = useRef(false);
 
   function cancelSpeech() {
     speechEpochRef.current++;
@@ -171,6 +263,12 @@ export default function PracticeScreen() {
   useEffect(() => {
     answerRef.current = answer;
   }, [answer]);
+  useEffect(() => {
+    listenStageRef.current = listenStage;
+  }, [listenStage]);
+  // isPausedRef is set directly (not via effect) in handlePause/handleResume:
+  // handleResume calls functions that check it synchronously, before a
+  // state-driven effect would have run.
 
   // Find the list and start session
   useEffect(() => {
@@ -208,7 +306,7 @@ export default function PracticeScreen() {
         // Only warm the initial lookahead window, not the whole list — the
         // sliding-window effect below keeps it topped up as the user advances
         if (speech.pregenerate) {
-          const lookahead = sessionList.slice(0, WINDOW_SIZE);
+          const lookahead = sessionList.slice(0, LOOKAHEAD_WINDOW_SIZE);
           speech.pregenerate(lookahead.map((p) => p.acceptedTranslations[0]), found.targetLanguage);
           speech.pregenerate(lookahead.map((p) => p.nativeSentence), found.nativeLanguage);
         }
@@ -216,7 +314,7 @@ export default function PracticeScreen() {
     }
   }, [lists, id, status, start, started]);
 
-  // Sliding lookahead window: keeps at most WINDOW_SIZE phrases warmed ahead
+  // Sliding lookahead window: keeps at most LOOKAHEAD_WINDOW_SIZE phrases warmed ahead
   // of the current one, per language. Advancing evicts the phrase that fell
   // behind (unless it's pinned/persisted) and warms the one that just entered
   // the tail of the window.
@@ -224,7 +322,7 @@ export default function PracticeScreen() {
     if (!list || sessionPhrases.length === 0 || status !== "active") return;
 
     const currentIndex = progress.current - 1;
-    // The initial window (indices 0..WINDOW_SIZE-1) is already warmed at session start
+    // The initial window (indices 0..LOOKAHEAD_WINDOW_SIZE-1) is already warmed at session start
     if (currentIndex <= 0) return;
 
     const evictPhrase = sessionPhrases[currentIndex - 1];
@@ -233,39 +331,49 @@ export default function PracticeScreen() {
       speech.forget([evictPhrase.nativeSentence], list.nativeLanguage);
     }
 
-    const enterPhrase = sessionPhrases[currentIndex + WINDOW_SIZE - 1];
+    const enterPhrase = sessionPhrases[currentIndex + LOOKAHEAD_WINDOW_SIZE - 1];
     if (enterPhrase && speech.pregenerate) {
       speech.pregenerate([enterPhrase.acceptedTranslations[0]], list.targetLanguage);
       speech.pregenerate([enterPhrase.nativeSentence], list.nativeLanguage);
     }
   }, [progress.current]);
 
-  // Auto-speak the native sentence when phrase changes, then activate voice mode.
-  // On the very first phrase, an intro is read before it.
+  // Auto-speak the native sentence, then activate voice mode (manual mode) or
+  // the thinking pause (listen mode). On the very first phrase, an intro is
+  // read before it. Pulled out of the effect below so Resume can replay it
+  // without waiting for currentPhrase/status to change.
+  function presentCurrentPhrase() {
+    if (!currentPhrase || !list) return;
+    // Stop listening before TTS speaks to avoid capturing the app's own voice
+    if (listening) {
+      stopListening();
+    }
+    setVoicePhase(null);
+    setListenStage(null);
+
+    const withIntro = !introSpokenRef.current;
+    introSpokenRef.current = true;
+
+    const epoch = speechEpochRef.current;
+    (async () => {
+      if (withIntro) {
+        await speakFixed(buildIntro(list.targetLanguage), list.nativeLanguage);
+      }
+      if (speechEpochRef.current !== epoch) return;
+      await speak(currentPhrase.nativeSentence, list.nativeLanguage);
+    })().then(() => {
+      if (speechEpochRef.current !== epoch || isPausedRef.current) return;
+      if (isListenMode) {
+        startThinkingPause();
+      } else if (voiceMode) {
+        startVoicePhase("answer");
+      }
+    });
+  }
+
   useEffect(() => {
     if (currentPhrase && list && status === "active" && !lastResult) {
-      // Stop listening before TTS speaks to avoid capturing the app's own voice
-      if (listening) {
-        stopListening();
-      }
-      setVoicePhase(null);
-
-      const withIntro = !introSpokenRef.current;
-      introSpokenRef.current = true;
-
-      const epoch = speechEpochRef.current;
-      (async () => {
-        if (withIntro) {
-          await speakFixed(buildIntro(list.targetLanguage), list.nativeLanguage);
-        }
-        if (speechEpochRef.current !== epoch) return;
-        await speak(currentPhrase.nativeSentence, list.nativeLanguage);
-      })().then(() => {
-        if (speechEpochRef.current !== epoch) return;
-        if (voiceMode) {
-          startVoicePhase("answer");
-        }
-      });
+      presentCurrentPhrase();
     }
   }, [currentPhrase?.id, status]);
 
@@ -276,8 +384,27 @@ export default function PracticeScreen() {
     const phase = voicePhaseRef.current;
     const normalized = transcript.toLowerCase().trim();
 
-    if (phase === "answer") {
+    if (isListenMode && listenStageRef.current === "verifying") {
+      if (
+        normalized.includes("malo") ||
+        normalized.includes("mal") ||
+        normalized.includes("cal")
+      ) {
+        clearTranscript();
+        if (listening) stopListening();
+        finishListenPhrase(false);
+      } else if (
+        normalized.includes("bien") ||
+        normalized.includes("bueno") ||
+        normalized.includes("ven")
+      ) {
+        clearTranscript();
+        if (listening) stopListening();
+        finishListenPhrase(true);
+      }
+    } else if (phase === "answer") {
       // Just capture into the answer field
+      answerSpokenRef.current = true;
       setAnswer(transcript);
     } else if (phase === "pre-command") {
       if (normalized.includes("verify") || normalized.includes("verificar")) {
@@ -292,6 +419,7 @@ export default function PracticeScreen() {
         setVoicePhase(null);
         if (listening) stopListening();
         // Clear answer, re-read phrase, go back to answer phase
+        answerSpokenRef.current = false;
         setAnswer("");
         if (currentPhrase && list) {
           playBeep(600, 100);
@@ -324,13 +452,60 @@ export default function PracticeScreen() {
       }
     } else if (!phase && !voiceMode) {
       // Manual mic usage (non-voice mode)
+      answerSpokenRef.current = true;
       setAnswer(transcript);
     }
   }, [transcript]);
 
-  // When listening stops in voice mode, handle re-activation based on phase
+  // When listening stops: homologate the dictated answer (so the user sees
+  // what was accepted BEFORE verifying), then in voice mode re-activate the
+  // mic based on the current phase
   useEffect(() => {
-    if (!voiceMode || listening) return;
+    if (listening) return;
+    // Paused: don't homologate or re-activate the mic. Resume replays the
+    // current stage from scratch instead of continuing this one.
+    if (isPausedRef.current) return;
+
+    // Replace misheard-but-close spans (and proper nouns) with the expected
+    // wording, visibly, in the answer field. Typed text is never touched.
+    const homologateAnswer = () => {
+      if (!answerSpokenRef.current || !currentPhrase) return;
+      const spoken = answerRef.current.trim();
+      if (!spoken) return;
+      const homologated = homologateSpokenAnswer(
+        spoken,
+        currentPhrase.acceptedTranslations,
+        currentPhrase.properNouns
+      );
+      console.log(
+        `[Practice] transcripción: "${spoken}" -> homologado: "${homologated}"`
+      );
+      if (homologated !== spoken) {
+        answerRef.current = homologated;
+        setAnswer(homologated);
+      }
+    };
+
+    if (isListenMode) {
+      // Listen mode never uses the typed/spoken answer field — only the
+      // verify step (if enabled) listens, and only to grade the phrase
+      if (listenStageRef.current === "verifying" && voiceMode) {
+        const timeout = setTimeout(() => {
+          if (listenStageRef.current === "verifying") {
+            clearTranscript();
+            listen("en", VERIFY_CONTEXT);
+          }
+        }, 500);
+        return () => clearTimeout(timeout);
+      }
+      return;
+    }
+
+    if (!voiceMode) {
+      // Manual mic: give the final result event a beat to land, then homologate
+      const timeout = setTimeout(homologateAnswer, 300);
+      return () => clearTimeout(timeout);
+    }
 
     const phase = voicePhaseRef.current;
     if (!phase) return;
@@ -339,6 +514,7 @@ export default function PracticeScreen() {
       // User finished speaking their answer
       const timeout = setTimeout(() => {
         if (answerRef.current.trim()) {
+          homologateAnswer();
           startVoicePhase("pre-command");
         } else {
           // Nothing captured, try listening again
@@ -354,7 +530,7 @@ export default function PracticeScreen() {
         // Only re-activate if still in the same command phase
         if (voicePhaseRef.current === phase) {
           clearTranscript();
-          listen("en");
+          listen("en", COMMAND_CONTEXT);
         }
       }, 500);
       return () => clearTimeout(timeout);
@@ -362,8 +538,8 @@ export default function PracticeScreen() {
   }, [listening]);
 
   function startVoicePhase(phase: VoicePhase) {
-    // Never reopen the mic on a screen the user already left
-    if (!isFocusedRef.current) return;
+    // Never reopen the mic on a screen the user already left, or while paused
+    if (!isFocusedRef.current || isPausedRef.current) return;
     if (!list || speaking) {
       // If still speaking, retry after a short delay
       if (speaking) {
@@ -379,13 +555,86 @@ export default function PracticeScreen() {
     setVoicePhase(phase);
     clearTranscript();
 
-    // Listen in target language for answers, English for commands
+    // Listen in target language for answers, English for commands. Bias the
+    // recognizer toward what we expect to hear: the phrase's own words (plus
+    // its proper nouns) for answers, the fixed command set for commands.
     const listenLang = phase === "answer" ? list.targetLanguage : "en";
+    const context =
+      phase === "answer" && currentPhrase
+        ? [...currentPhrase.acceptedTranslations, ...(currentPhrase.properNouns ?? [])]
+        : COMMAND_CONTEXT;
     // Delay to avoid catching leftover audio or TTS echo; the guard covers a
     // blur happening inside that delay
     setTimeout(() => {
-      if (isFocusedRef.current) listen(listenLang);
+      if (isFocusedRef.current && !isPausedRef.current) listen(listenLang, context);
     }, 400);
+  }
+
+  /** Listen mode: pause after the native phrase so the user can produce their
+   * own answer (mentally or aloud — not tracked), sized to the expected answer. */
+  function startThinkingPause() {
+    if (!isFocusedRef.current || isPausedRef.current || !currentPhrase) return;
+    const target = currentPhrase.acceptedTranslations[0] ?? "";
+    const wordCount = Math.max(1, target.trim().split(/\s+/).filter(Boolean).length);
+    setListenStage("thinking");
+    startTimer(thinkFirstWordSeconds + (wordCount - 1) * thinkPerExtraWordSeconds);
+  }
+
+  /** Listen mode: speak the correct answer, then either wait for self-verify or move on */
+  function playCorrectAnswerThenContinue() {
+    if (!isFocusedRef.current || isPausedRef.current || !currentPhrase || !list) return;
+    setListenStage("answer-playing");
+    const epoch = speechEpochRef.current;
+    speak(currentPhrase.acceptedTranslations[0], list.targetLanguage).then(() => {
+      if (speechEpochRef.current !== epoch || !isFocusedRef.current || isPausedRef.current) return;
+      if (selfVerify) {
+        startVerifyWait();
+      } else {
+        // Brief pause before auto-advancing; the countdown effect below
+        // calls finishListenPhrase() when it elapses. "Siguiente" still
+        // cancels it immediately via handleNext()'s own stopTimer().
+        startTimer(LISTEN_NEXT_DELAY_SECONDS);
+      }
+    });
+  }
+
+  /** Listen mode + self-verify: wait up to VERIFY_SECONDS for a button tap or spoken result */
+  function startVerifyWait() {
+    if (!isFocusedRef.current || isPausedRef.current || !list) return;
+    setListenStage("verifying");
+    startTimer(VERIFY_SECONDS);
+    if (voiceMode) {
+      const epoch = speechEpochRef.current;
+      const prompt = verifyPromptSpokenRef.current ? VERIFY_PROMPT_REPEAT : VERIFY_PROMPT_FIRST;
+      verifyPromptSpokenRef.current = true;
+      // Speak the grading prompt, then the same "your turn" beep used
+      // elsewhere, before opening the mic — otherwise the user has no cue
+      // that it's time to say "bien" or "malo".
+      speakFixed(prompt, list.nativeLanguage).then(() => {
+        if (speechEpochRef.current !== epoch || !isFocusedRef.current || isPausedRef.current) return;
+        if (listenStageRef.current !== "verifying") return;
+        playBeep(600, 100);
+        setTimeout(() => {
+          if (isFocusedRef.current && !isPausedRef.current && listenStageRef.current === "verifying") {
+            clearTranscript();
+            listen("en", VERIFY_CONTEXT);
+          }
+        }, 400);
+      });
+    }
+  }
+
+  /** Listen mode: record the self-graded result (if any) and advance. `isCorrect`
+   * is null when self-verify is off, or the verify window timed out unanswered —
+   * the phrase is practiced but not scored, like a sponsored phrase. */
+  function finishListenPhrase(isCorrect: boolean | null) {
+    if (listening) stopListening();
+    setListenStage(null);
+    if (isCorrect !== null && currentPhrase && list && !currentPhrase.sponsoredBy) {
+      submitSelfGraded(isCorrect);
+      recordPhraseResult(list.id, currentPhrase.id, isCorrect);
+    }
+    handleNext();
   }
 
   // Navigate to results when completed
@@ -398,16 +647,18 @@ export default function PracticeScreen() {
     }
   }, [status]);
 
-  // Timer logic
+  // Timer logic. Ticks every 100ms (not 1000ms) so sub-second durations —
+  // the thinking pause can be configured down to fractions of a second —
+  // fire close to on time instead of waiting for the next whole second.
+  // Display still rounds up to whole seconds.
   const startTimer = useCallback((seconds: number) => {
     stopTimer();
-    setCountdown(seconds);
+    const endAt = Date.now() + seconds * 1000;
+    setCountdown(Math.ceil(seconds));
     timerRef.current = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev === null || prev <= 1) return 0;
-        return prev - 1;
-      });
-    }, 1000);
+      const remainingMs = endAt - Date.now();
+      setCountdown(remainingMs <= 0 ? 0 : Math.ceil(remainingMs / 1000));
+    }, 100);
   }, []);
 
   function stopTimer() {
@@ -418,9 +669,24 @@ export default function PracticeScreen() {
   }
 
   useEffect(() => {
-    if (countdown === 0 && lastResult) {
+    if (countdown !== 0) return;
+    if (lastResult) {
       stopTimer();
       handleNext();
+      return;
+    }
+    if (listenStage === "thinking") {
+      stopTimer();
+      playCorrectAnswerThenContinue();
+    } else if (listenStage === "verifying") {
+      stopTimer();
+      if (listening) stopListening();
+      // Timed out without a self-report: nothing to record, just move on
+      finishListenPhrase(null);
+    } else if (listenStage === "answer-playing") {
+      // Post-answer pause elapsed (self-verify off) — advance on its own
+      stopTimer();
+      finishListenPhrase(null);
     }
   }, [countdown]);
 
@@ -438,6 +704,7 @@ export default function PracticeScreen() {
         speech.stop();
         stopListening();
         setVoicePhase(null);
+        setListenStage(null);
         clearTranscript();
       };
     }, [speech, stopListening, clearTranscript])
@@ -465,6 +732,15 @@ export default function PracticeScreen() {
     setCountdown(-1);
   }
 
+  /** Listen mode: the user signals they already have their answer, cutting
+   * the thinking pause short and jumping straight to the correct answer. */
+  function handleReadyForAnswer() {
+    if (listenStageRef.current !== "thinking" || isPausedRef.current) return;
+    stopTimer();
+    setCountdown(null);
+    playCorrectAnswerThenContinue();
+  }
+
   function doSubmit(answerText: string) {
     if (!currentPhrase || !list) return;
     // The phrase may still be being read (user answered early): cut it and
@@ -475,7 +751,11 @@ export default function PracticeScreen() {
       stopListening();
     }
     const result = submitAnswer(answerText);
+    console.log(
+      `[Practice] "${currentPhrase.nativeSentence}" -> ${answerSpokenRef.current ? "voz" : "texto"}: "${answerText}" | esperado: ${JSON.stringify(currentPhrase.acceptedTranslations)} | ${result.isCorrect ? "CORRECTO" : "INCORRECTO"}`
+    );
     setLastResult(result);
+    answerSpokenRef.current = false;
     setAnswer("");
     clearTranscript();
     setVoicePhase(null);
@@ -512,9 +792,92 @@ export default function PracticeScreen() {
     setCountdown(null);
     setLastResult(null);
     setVoicePhase(null);
+    setListenStage(null);
     clearTranscript();
+    answerSpokenRef.current = false;
     setAnswer("");
+    if (listening) stopListening();
+    // Manually advancing always resumes normal playback for the phrase it lands on
+    isPausedRef.current = false;
+    setPaused(false);
     next();
+  }
+
+  /** Goes back to the previous phrase. Re-answering it replaces its earlier
+   * result (see usePracticeSession) instead of double-counting the score. */
+  function handlePrevious() {
+    if (progress.current <= 1) return;
+    cancelSpeech();
+    stopTimer();
+    setCountdown(null);
+    setLastResult(null);
+    setVoicePhase(null);
+    setListenStage(null);
+    clearTranscript();
+    answerSpokenRef.current = false;
+    setAnswer("");
+    if (listening) stopListening();
+    isPausedRef.current = false;
+    setPaused(false);
+    previous();
+  }
+
+  /** Freezes audio, timers and the mic. Available in every mode. */
+  function handlePause() {
+    if (isPausedRef.current) return;
+    isPausedRef.current = true;
+    setPaused(true);
+    cancelSpeech();
+    stopTimer();
+    if (listening) stopListening();
+  }
+
+  /**
+   * Resumes from wherever pausing left off. Rather than trying to restore an
+   * exact mid-utterance/mid-countdown position, it replays the current
+   * stage's audio and restarts its timer from the top.
+   */
+  function handleResume() {
+    isPausedRef.current = false;
+    setPaused(false);
+
+    if (lastResult) {
+      startTimer(lastResult.isCorrect ? TIMER_CORRECT_SECONDS : TIMER_INCORRECT_SECONDS);
+      if (voiceMode) startVoicePhase("post-command");
+      return;
+    }
+
+    if (isListenMode) {
+      const stage = listenStageRef.current;
+      if (stage === "thinking") startThinkingPause();
+      else if (stage === "answer-playing") playCorrectAnswerThenContinue();
+      else if (stage === "verifying") startVerifyWait();
+      else presentCurrentPhrase();
+      return;
+    }
+
+    if (voiceMode) {
+      const phase = voicePhaseRef.current;
+      if (phase === "answer" || phase === "pre-command" || phase === "post-command") {
+        startVoicePhase(phase);
+      } else {
+        presentCurrentPhrase();
+      }
+    }
+    // Plain manual mode (no voice): nothing auto-driven to resume — typing continues as-is
+  }
+
+  /** Paused + listen mode only: skip straight to revealing the correct answer,
+   * resuming playback in the process. Mirrors handleReadyForAnswer, but usable
+   * from any pre-reveal stage (including mid-pause before "thinking" even
+   * started) instead of only the thinking pause. */
+  function handleRevealWhilePaused() {
+    if (!isPausedRef.current || !isListenMode) return;
+    isPausedRef.current = false;
+    setPaused(false);
+    stopTimer();
+    setCountdown(null);
+    playCorrectAnswerThenContinue();
   }
 
   async function handleAddAsCorrect() {
@@ -538,7 +901,12 @@ export default function PracticeScreen() {
     if (listening) {
       stopListening();
     } else if (list) {
-      listen(list.targetLanguage);
+      listen(
+        list.targetLanguage,
+        currentPhrase
+          ? [...currentPhrase.acceptedTranslations, ...(currentPhrase.properNouns ?? [])]
+          : undefined
+      );
     }
   }
 
@@ -547,7 +915,13 @@ export default function PracticeScreen() {
     cancelSpeech();
     stopTimer();
     if (listening) stopListening();
-    router.replace(`/list/${id}`);
+    // Fire-and-forget: the interstitial (at most one every 2 days) overlays
+    // natively, so it doesn't need to block the navigation below
+    void fullscreenAds.maybeShowSessionAd();
+    // Detail is already underneath practice on the stack — pop back to it
+    // instead of pushing a duplicate instance (which made the real one
+    // underneath look like it "refreshed" on the next back press).
+    router.back();
   }
 
   if (!list || status === "idle") {
@@ -580,18 +954,38 @@ export default function PracticeScreen() {
           </Pressable>
         </View>
 
-        {voiceMode && (
+        {!isListenMode && voiceMode && (
           <View style={styles.voiceIndicator}>
             <Text style={styles.voiceIndicatorText}>
               🎙️ Modo voz
-              {voicePhase === "answer" && " · Escuchando respuesta..."}
-              {voicePhase === "pre-command" && ' · Di: "verify" o "repeat"'}
-              {voicePhase === "post-command" && ' · Di: "next", "repeat" o "stop"'}
+              {paused && " · ⏸ Pausado"}
+              {!paused && voicePhase === "answer" && " · Escuchando respuesta..."}
+              {!paused && voicePhase === "pre-command" && ' · Di: "verify" o "repeat"'}
+              {!paused && voicePhase === "post-command" && ' · Di: "next", "repeat" o "stop"'}
             </Text>
           </View>
         )}
 
-        {/* The phrase gets the vertical space; everything else hugs the edges */}
+        {isListenMode && (
+          <View style={styles.voiceIndicator}>
+            <Text style={styles.voiceIndicatorText}>
+              🎧 Modo escucha
+              {paused && " · ⏸ Pausado"}
+              {!paused && listenStage === "thinking" && ` · Piensa tu respuesta... ${countdown ?? ""}s`}
+              {!paused && listenStage === "answer-playing" && " · Reproduciendo respuesta correcta..."}
+              {!paused && listenStage === "verifying" &&
+                ` · ¿Lo hiciste bien?${voiceMode ? ' (di "bien" o "malo")' : ""} ${countdown ?? ""}s`}
+            </Text>
+          </View>
+        )}
+
+        {/* The phrase gets the vertical space; everything else hugs the edges.
+            Wrapped in KeyboardAvoidingView so the footer's AnswerInput stays
+            above the keyboard instead of being covered by it. */}
+        <KeyboardAvoidingView
+          style={styles.keyboardAvoiding}
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+        >
         <ContentContainer maxWidth={Layout.readingMaxWidth} style={styles.stage}>
           <View style={styles.phraseArea}>
             {currentPhrase?.sponsoredBy && (
@@ -621,12 +1015,33 @@ export default function PracticeScreen() {
             <ThemedText style={styles.phrase}>{currentPhrase?.nativeSentence}</ThemedText>
 
             {/* Learning mode: the expected answer stays visible while typing.
-                Hidden once feedback is up — it already shows the answer. */}
-            {list.showTranslation && currentPhrase && !lastResult && (
-              <Text style={[styles.revealedTranslation, { color: colors.textSecondary }]}>
-                💡 {currentPhrase.acceptedTranslations[0]}
-              </Text>
+                Hidden once feedback is up — it already shows the answer.
+                Listen mode has its own reveal below instead. */}
+            {!isListenMode && list.showTranslation && currentPhrase && !lastResult && (
+              <TranslationsList
+                key={`learn-${currentPhrase.id}`}
+                translations={currentPhrase.acceptedTranslations}
+                itemPrefix="💡 "
+                textStyle={[styles.revealedTranslation, { color: colors.textSecondary }]}
+                linkStyle={[styles.revealLink, { color: colors.textMuted }]}
+              />
             )}
+
+            {/* Listen mode: show the correct translation as text for as long as
+                it's being read/graded — from the moment it starts playing until
+                the phrase advances, not before (so it doesn't spoil the "think
+                of your own answer" pause). */}
+            {isListenMode &&
+              (listenStage === "answer-playing" || listenStage === "verifying") &&
+              currentPhrase && (
+                <TranslationsList
+                  key={`listen-${currentPhrase.id}`}
+                  translations={currentPhrase.acceptedTranslations}
+                  itemPrefix="💡 "
+                  textStyle={[styles.revealedTranslation, { color: colors.textSecondary }]}
+                  linkStyle={[styles.revealLink, { color: colors.textMuted }]}
+                />
+              )}
 
             <Pressable
               onPress={handleReplay}
@@ -645,7 +1060,39 @@ export default function PracticeScreen() {
           </View>
 
           <View style={styles.footer}>
-            {lastResult && currentPhrase ? (
+            {isListenMode ? (
+              listenStage === "thinking" && !paused ? (
+                <Pressable
+                  onPress={handleReadyForAnswer}
+                  style={({ pressed }) => [styles.nextButton, pressed && styles.pressed]}
+                >
+                  <Text style={styles.nextButtonText}>Ya tengo la respuesta →</Text>
+                </Pressable>
+              ) : listenStage === "verifying" && selfVerify ? (
+                <View style={styles.verifyRow}>
+                  <Pressable
+                    onPress={() => finishListenPhrase(true)}
+                    style={({ pressed }) => [
+                      styles.verifyButton,
+                      styles.verifyCorrect,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.verifyButtonText}>✓ Lo hice bien</Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => finishListenPhrase(false)}
+                    style={({ pressed }) => [
+                      styles.verifyButton,
+                      styles.verifyIncorrect,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.verifyButtonText}>✗ Lo hice mal</Text>
+                  </Pressable>
+                </View>
+              ) : null
+            ) : lastResult && currentPhrase ? (
               <>
                 <PracticeFeedback
                   result={lastResult}
@@ -672,7 +1119,11 @@ export default function PracticeScreen() {
             ) : (
               <AnswerInput
                 value={answer}
-                onChangeText={setAnswer}
+                onChangeText={(text) => {
+                  // Manual edits make it a typed answer — no homologation
+                  answerSpokenRef.current = false;
+                  setAnswer(text);
+                }}
                 onSubmit={handleSubmit}
                 micAvailable={micAvailable}
                 listening={listening}
@@ -681,6 +1132,63 @@ export default function PracticeScreen() {
             )}
           </View>
         </ContentContainer>
+        </KeyboardAvoidingView>
+
+        {/* Transport controls: available in every mode, regardless of stage.
+            Pinned at the very bottom, below everything else. */}
+        <View style={styles.bottomControls}>
+          {paused && isListenMode && listenStage !== "answer-playing" && listenStage !== "verifying" && (
+            <Pressable
+              onPress={handleRevealWhilePaused}
+              style={({ pressed }) => [styles.revealButton, pressed && styles.pressed]}
+            >
+              <Text style={styles.revealButtonText}>👁 Ya tengo la respuesta</Text>
+            </Pressable>
+          )}
+          <View style={styles.controlsRow}>
+            <Pressable
+              onPress={handlePrevious}
+              disabled={progress.current <= 1}
+              accessibilityLabel="Frase anterior"
+              style={({ pressed }) => [
+                styles.controlButton,
+                { backgroundColor: colors.surfaceMuted },
+                pressed && styles.pressed,
+                progress.current <= 1 && styles.disabled,
+              ]}
+            >
+              <Text style={[styles.controlButtonText, { color: colors.textSecondary }]}>
+                ⏮ Anterior
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={paused ? handleResume : handlePause}
+              accessibilityLabel={paused ? "Reanudar" : "Pausar"}
+              style={({ pressed }) => [
+                styles.controlButton,
+                { backgroundColor: colors.surfaceMuted },
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={[styles.controlButtonText, { color: colors.textSecondary }]}>
+                {paused ? "▶ Reanudar" : "⏸ Pausar"}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={handleNext}
+              accessibilityLabel="Siguiente frase"
+              style={({ pressed }) => [
+                styles.controlButton,
+                { backgroundColor: colors.surfaceMuted },
+                pressed && styles.pressed,
+              ]}
+            >
+              <Text style={[styles.controlButtonText, { color: colors.textSecondary }]}>
+                Siguiente ⏭
+              </Text>
+            </Pressable>
+          </View>
+        </View>
       </SafeAreaView>
     </ThemedView>
   );
@@ -719,6 +1227,37 @@ const styles = StyleSheet.create({
     fontSize: 16,
     lineHeight: 18,
   },
+  bottomControls: {
+    gap: Spacing.two,
+    paddingHorizontal: Spacing.four,
+    paddingTop: Spacing.two,
+    paddingBottom: Spacing.two,
+  },
+  controlsRow: {
+    flexDirection: "row",
+    gap: Spacing.two,
+  },
+  controlButton: {
+    flex: 1,
+    paddingVertical: Spacing.two,
+    borderRadius: Radius.md,
+    alignItems: "center",
+  },
+  controlButtonText: {
+    fontSize: 12,
+    fontWeight: "600",
+  },
+  revealButton: {
+    paddingVertical: Spacing.two,
+    borderRadius: Radius.md,
+    alignItems: "center",
+    backgroundColor: Brand.accent,
+  },
+  revealButtonText: {
+    color: Brand.onPrimary,
+    fontSize: 13,
+    fontWeight: "600",
+  },
   voiceIndicator: {
     alignSelf: "center",
     marginTop: Spacing.two,
@@ -726,6 +1265,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing.three,
     borderRadius: Radius.pill,
     backgroundColor: Brand.primary,
+  },
+  keyboardAvoiding: {
+    flex: 1,
   },
   voiceIndicatorText: {
     color: Brand.accentSoft,
@@ -785,6 +1327,11 @@ const styles = StyleSheet.create({
     fontStyle: "italic",
     textAlign: "center",
   },
+  revealLink: {
+    fontSize: 12,
+    textAlign: "center",
+    textDecorationLine: "underline",
+  },
   listen: {
     marginTop: Spacing.two,
     paddingVertical: Spacing.two,
@@ -812,6 +1359,27 @@ const styles = StyleSheet.create({
     backgroundColor: Brand.accent,
   },
   nextButtonText: {
+    color: Brand.onPrimary,
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  verifyRow: {
+    flexDirection: "row",
+    gap: Spacing.two,
+  },
+  verifyButton: {
+    flex: 1,
+    paddingVertical: Spacing.three,
+    borderRadius: Radius.lg,
+    alignItems: "center",
+  },
+  verifyCorrect: {
+    backgroundColor: Brand.success,
+  },
+  verifyIncorrect: {
+    backgroundColor: Brand.error,
+  },
+  verifyButtonText: {
     color: Brand.onPrimary,
     fontSize: 14,
     fontWeight: "600",

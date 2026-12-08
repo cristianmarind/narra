@@ -1,6 +1,6 @@
 import { useFocusEffect, useRouter } from "expo-router";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Pressable, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { BreadcrumbBar } from "@/components/breadcrumb-bar";
@@ -10,98 +10,57 @@ import { NarraLogo } from "@/components/narra-logo";
 import { ThemedText } from "@/components/themed-text";
 import { ThemedView } from "@/components/themed-view";
 import { Brand, Radius, Spacing } from "@/constants/theme";
-import { fixedPromptsFor } from "@/constants/speech-prompts";
+import { useAudioWarmup } from "@/hooks/use-audio-warmup";
 import { useBreakpoint } from "@/hooks/use-breakpoint";
 import { usePhraseLists } from "@/hooks/use-phrase-lists";
-import { useTheme } from "@/hooks/use-theme";
+import { useAppTheme } from "@/hooks/use-app-theme";
 import { useServices } from "@/services";
 import { formatRelativeTime } from "@/utils";
 
 export default function HomeScreen() {
-  const { lists, loading } = usePhraseLists();
+  const { lists, loading, checkForListUpdates } = usePhraseLists();
   const { speech } = useServices();
   const { isCompact, gridColumns } = useBreakpoint();
-  const colors = useTheme();
+  const { colors } = useAppTheme();
   const router = useRouter();
 
-  // TTS warmup state (non-blocking)
-  const [warmupStatus, setWarmupStatus] = useState<string | null>(null);
+  // Non-blocking warmup indicator; warms the audio that's always needed as
+  // soon as the lists are ready
+  const warmupStatus = useAudioWarmup(lists, loading);
 
-  // On mount and when lists change, warm the audio that's always needed:
-  // the app's fixed phrases (pinned, permanent) first, then the first phrase
-  // of each list (persisted, but may be regenerated on a speed change).
+  // Manual "check for updates": pull-to-refresh (touch) and a button
+  // (desktop/no-touch) both drive the same state. The auto-sync on launch is
+  // cache-first (24h) — this bypasses that so the action never feels like a
+  // no-op just because it ran recently.
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updatesMessage, setUpdatesMessage] = useState<string | null>(null);
+  const messageTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const handleCheckForUpdates = useCallback(async () => {
+    if (checkingUpdates) return;
+    setCheckingUpdates(true);
+    setUpdatesMessage(null);
+    try {
+      const count = await checkForListUpdates();
+      setUpdatesMessage(
+        count > 0
+          ? `✓ ${count} ${count === 1 ? "lista actualizada" : "listas actualizadas"}`
+          : "Ya estás al día"
+      );
+    } catch {
+      setUpdatesMessage("No se pudo buscar actualizaciones");
+    } finally {
+      setCheckingUpdates(false);
+      if (messageTimeoutRef.current) clearTimeout(messageTimeoutRef.current);
+      messageTimeoutRef.current = setTimeout(() => setUpdatesMessage(null), 3500);
+    }
+  }, [checkingUpdates, checkForListUpdates]);
+
   useEffect(() => {
-    if (loading || lists.length === 0) return;
-
-    // Fixed app phrases ("Correcto", "Incorrecto", the intro) — pinned so they
-    // survive a speed change, and always available no matter which list opens.
-    // No progress banner: these are three short phrases per language, and the
-    // per-list loop below already reports progress for the bulk of the work.
-    if (speech.pregeneratePinned) {
-      const byNativeLang = new Map<string, Set<string>>();
-      for (const list of lists) {
-        const prompts = byNativeLang.get(list.nativeLanguage) ?? new Set<string>();
-        for (const prompt of fixedPromptsFor(list.targetLanguage)) prompts.add(prompt);
-        byNativeLang.set(list.nativeLanguage, prompts);
-      }
-      for (const [language, prompts] of byNativeLang) {
-        speech.pregeneratePinned(Array.from(prompts), language);
-      }
-    }
-
-    if (!speech.pregeneratePersistent) return;
-
-    // { text, language, label } — label is what the warmup banner shows
-    const queue: { text: string; language: string; label: string }[] = [];
-    const seen = new Set<string>();
-
-    const enqueue = (text: string, language: string, label: string) => {
-      if (!text) return;
-      const key = `${language}::${text}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      queue.push({ text, language, label });
+    return () => {
+      if (messageTimeoutRef.current) clearTimeout(messageTimeoutRef.current);
     };
-
-    for (const list of lists) {
-      if (list.phrases.length === 0) continue;
-      const first = list.phrases[0];
-
-      // Target language: the expected answer, read back during feedback
-      enqueue(first.acceptedTranslations[0], list.targetLanguage, list.name);
-
-      // Native language: the prompt sentence, read at the start of every round.
-      // Warming it here also triggers the Spanish model download up front, so the
-      // first practice round doesn't stall waiting for it.
-      enqueue(first.nativeSentence, list.nativeLanguage, list.name);
-    }
-
-    if (queue.length === 0) return;
-
-    // Batch per language, preserving the order above
-    const byLang = new Map<string, { texts: string[]; labels: string[] }>();
-    for (const item of queue) {
-      const existing = byLang.get(item.language) ?? { texts: [], labels: [] };
-      existing.texts.push(item.text);
-      existing.labels.push(item.label);
-      byLang.set(item.language, existing);
-    }
-
-    (async () => {
-      for (const [language, { texts, labels }] of byLang) {
-        await speech.pregeneratePersistent!(texts, language, (current, total, text, status) => {
-          const label = labels[current - 1];
-          if (status === "generating") {
-            setWarmupStatus(`Generando audio: "${label}" (${current}/${total})`);
-          } else if (status === "checking") {
-            setWarmupStatus(`Verificando cache: "${label}" (${current}/${total})`);
-          }
-          // Don't show anything for "cached" — it's instant
-        });
-      }
-      setWarmupStatus(null);
-    })();
-  }, [loading, lists.length]);
+  }, []);
 
   // Returning home ends any list/practice flow: abandon their still-queued
   // warmups and drop the session cache (pinned/persisted entries survive).
@@ -160,7 +119,12 @@ export default function HomeScreen() {
             </Pressable>
           </View>
         ) : (
-          <ScrollView contentContainerStyle={styles.scrollContent}>
+          <ScrollView
+            contentContainerStyle={styles.scrollContent}
+            refreshControl={
+              <RefreshControl refreshing={checkingUpdates} onRefresh={handleCheckForUpdates} />
+            }
+          >
             <ContentContainer>
               {/* Title lives in the breadcrumb / header; only the meta line here
                   so it isn't repeated twice on the same screen */}
@@ -169,6 +133,30 @@ export default function HomeScreen() {
                   {lists.length} {lists.length === 1 ? "lista" : "listas"}
                   {lastActivity ? ` · última práctica ${lastActivity}` : ""}
                 </Text>
+
+                {/* Pull-to-refresh covers touch devices; this covers mouse/desktop,
+                    where there's no gesture to pull down on. */}
+                <View style={styles.updatesRow}>
+                  <Pressable
+                    onPress={handleCheckForUpdates}
+                    disabled={checkingUpdates}
+                    accessibilityLabel="Buscar actualizaciones de listas"
+                    style={({ pressed }) => [
+                      styles.updatesButton,
+                      pressed && styles.pressed,
+                      checkingUpdates && styles.disabled,
+                    ]}
+                  >
+                    <Text style={[styles.updatesButtonText, { color: colors.textMuted }]}>
+                      {checkingUpdates ? "Buscando…" : "↻ Buscar actualizaciones"}
+                    </Text>
+                  </Pressable>
+                  {updatesMessage && (
+                    <Text style={[styles.updatesMessage, { color: colors.textMuted }]}>
+                      {updatesMessage}
+                    </Text>
+                  )}
+                </View>
               </View>
 
               <View style={styles.grid}>
@@ -235,6 +223,21 @@ const styles = StyleSheet.create({
   subtitle: {
     fontSize: 11,
   },
+  updatesRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: Spacing.two,
+  },
+  updatesButton: {
+    alignSelf: "flex-start",
+  },
+  updatesButtonText: {
+    fontSize: 11,
+    fontWeight: "600",
+  },
+  updatesMessage: {
+    fontSize: 11,
+  },
   grid: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -290,5 +293,8 @@ const styles = StyleSheet.create({
   },
   pressed: {
     opacity: 0.7,
+  },
+  disabled: {
+    opacity: 0.5,
   },
 });

@@ -17,6 +17,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { BreadcrumbBar } from "@/components/breadcrumb-bar";
 import { ThemedText } from "@/components/themed-text";
 import { ThemedView } from "@/components/themed-view";
+import { PERSISTED_PHRASES_PER_LIST } from "@/constants/practice";
 import { Brand, Spacing } from "@/constants/theme";
 import { usePhraseLists } from "@/hooks/use-phrase-lists";
 import { useServices } from "@/services";
@@ -29,11 +30,15 @@ import { useServices } from "@/services";
  *   "targetLanguage": "en",
  *   "phrases": [
  *     {
- *       "nativeSentence": "Hola",
- *       "acceptedTranslations": ["Hello", "Hi"]
+ *       "nativeSentence": "María vive en Bogotá",
+ *       "acceptedTranslations": ["María lives in Bogotá"],
+ *       "properNouns": ["María", "Bogotá"]
  *     }
  *   ]
  * }
+ *
+ * `properNouns` is optional: names and Spanish words that speech recognition
+ * can't transcribe faithfully — spoken practice always accepts them.
  */
 interface ImportedList {
   name: string;
@@ -42,6 +47,7 @@ interface ImportedList {
   phrases: {
     nativeSentence: string;
     acceptedTranslations: string[];
+    properNouns?: string[];
   }[];
 }
 
@@ -61,7 +67,11 @@ function validateImportedData(data: unknown): data is ImportedList {
       phrase.nativeSentence.trim() !== "" &&
       Array.isArray(phrase.acceptedTranslations) &&
       phrase.acceptedTranslations.length > 0 &&
-      phrase.acceptedTranslations.every((t: unknown) => typeof t === "string" && (t as string).trim() !== "")
+      phrase.acceptedTranslations.every((t: unknown) => typeof t === "string" && (t as string).trim() !== "") &&
+      // Optional; when present it must be an array of non-empty strings
+      (phrase.properNouns === undefined ||
+        (Array.isArray(phrase.properNouns) &&
+          phrase.properNouns.every((n: unknown) => typeof n === "string" && (n as string).trim() !== "")))
     );
   });
 }
@@ -81,16 +91,18 @@ export default function ImportListScreen() {
       const list = await createList(data.name, data.nativeLanguage, data.targetLanguage);
 
       for (const phrase of data.phrases) {
-        await addPhrase(list.id, phrase.nativeSentence, phrase.acceptedTranslations);
+        await addPhrase(list.id, phrase.nativeSentence, phrase.acceptedTranslations, phrase.properNouns);
       }
 
       // Show success message briefly
       setSuccessMessage(`"${data.name}" importada con ${data.phrases.length} frases`);
 
-      // Pre-generate first phrase audio in background (fire-and-forget)
+      // Pre-generate leading-phrase audio in background (fire-and-forget)
       if (speech.pregeneratePersistent && data.phrases.length > 0) {
-        const firstText = data.phrases[0].acceptedTranslations[0];
-        speech.pregeneratePersistent([firstText], data.targetLanguage).catch(() => {
+        const leadingTexts = data.phrases
+          .slice(0, PERSISTED_PHRASES_PER_LIST)
+          .map((p) => p.acceptedTranslations[0]);
+        speech.pregeneratePersistent(leadingTexts, data.targetLanguage).catch(() => {
           // Silently ignore errors — audio will be generated on demand later
         });
       }
@@ -108,7 +120,7 @@ export default function ImportListScreen() {
 
   function handleParseText() {
     if (!jsonText.trim()) {
-      Alert.alert("Error", "Pega el JSON primero");
+      Alert.alert("Error", "Pega el listado primero");
       return;
     }
 
@@ -174,7 +186,7 @@ export default function ImportListScreen() {
           items={[
             { label: "Mis listas", onPress: () => router.replace("/") },
             { label: "Nueva lista", onPress: () => router.replace("/list/new") },
-            { label: "Importar JSON" },
+            { label: "Importar lista" },
           ]}
         />
 
@@ -198,9 +210,9 @@ export default function ImportListScreen() {
         <ScrollView contentContainerStyle={styles.content}>
           {/* Instructions */}
           <View style={styles.section}>
-            <ThemedText type="subtitle">Importar lista desde JSON</ThemedText>
+            <ThemedText type="subtitle">Importar lista</ThemedText>
             <ThemedText type="small" themeColor="textSecondary">
-              Selecciona un archivo, pega el JSON directamente, o genera uno con IA.
+              Selecciona un archivo, pega el listado directamente, o genera uno con IA.
             </ThemedText>
             <Pressable
               onPress={() => router.push("/list/ai-helper")}
@@ -238,7 +250,7 @@ export default function ImportListScreen() {
           {/* Paste JSON text */}
           <View style={styles.section}>
             <ThemedText type="small" themeColor="textSecondary">
-              Pega el JSON directamente:
+              Pega el listado directamente:
             </ThemedText>
             <TextInput
               style={styles.textArea}
@@ -260,7 +272,7 @@ export default function ImportListScreen() {
               ]}
             >
               <ThemedText style={styles.secondaryButtonText}>
-                Importar JSON
+                Importar lista
               </ThemedText>
             </Pressable>
           </View>
